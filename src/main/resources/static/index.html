@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>GeoPredio Perú</title>
+
+  <!-- Tailwind CSS -->
+  <script src="https://cdn.tailwindcss.com"></script>
+
+  <!-- Leaflet -->
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+
+  <!-- Esri Leaflet -->
+  <script src="https://unpkg.com/esri-leaflet@3.0.12/dist/esri-leaflet.js"></script>
+
+  <!-- shpjs para leer shapefiles ZIP -->
+  <script src="https://unpkg.com/shpjs@latest/dist/shp.min.js"></script>
+
+  <style>
+    #map { width: 100%; height: 100%; }
+
+    .header { background-color: #ff8c00; }
+    .sidebar {
+      width: 20rem;
+      min-width: 20rem;
+      max-width: 20rem;
+    }
+    .list-item:hover { border-left: 3px solid #ff8c00; }
+
+    #loading-screen {
+      position: absolute; top: 0; left: 0;
+      width: 100%; height: 100%;
+      background: rgba(255, 255, 255, 0.8);
+      display: flex; justify-content: center; align-items: center;
+      font-size: 24px; z-index: 10000;
+    }
+    #error-message {
+      position: absolute; top: 10px; left: 50%;
+      transform: translateX(-50%);
+      background: #ef4444; color: white;
+      padding: 10px; border-radius: 5px;
+      box-shadow: 0 2px 4px rgba(0,0,0,0.2);
+      z-index: 10001; display: none;
+    }
+    .switch { position: relative; display: inline-block; width: 40px; height: 22px; }
+    .switch input { opacity: 0; width: 0; height: 0; }
+    .slider {
+      position: absolute; cursor: pointer;
+      top: 0; left: 0; right: 0; bottom: 0;
+      background-color: #ccc; transition: .4s; border-radius: 22px;
+    }
+    .slider:before {
+      position: absolute; content: "";
+      height: 16px; width: 16px;
+      left: 3px; bottom: 3px;
+      background-color: white; transition: .4s; border-radius: 50%;
+    }
+    input:checked + .slider { background-color: #ff8c00; }
+    input:checked + .slider:before { transform: translateX(18px); }
+  </style>
+</head>
+<body class="bg-gray-100 font-sans antialiased flex flex-col h-screen">
+
+  <!-- Encabezado -->
+  <header class="header text-white p-4 shadow-lg flex justify-between items-center rounded-b-lg">
+    <div class="flex items-center space-x-2">
+      <span class="text-xl font-bold">GeoPredio Perú</span>
+    </div>
+    <nav>
+      <a href="#" class="text-white hover:text-gray-200">Acerca de</a>
+    </nav>
+  </header>
+
+  <main class="flex-1 flex overflow-hidden">
+    <!-- Barra lateral -->
+    <aside class="sidebar bg-white p-4 shadow-xl overflow-y-auto">
+      <h2 class="text-lg font-bold mb-3 text-orange-600 border-b-2 border-orange-600 pb-1">
+        Grupos de Capas Temáticas
+      </h2>
+
+      <!-- Botón de carga de shapefile -->
+      <div class="mb-4">
+        <button id="btnUploadShp" class="w-full p-2 bg-orange-500 text-white rounded">
+          📂 Cargar Shapefile (ZIP)
+        </button>
+        <input type="file" id="fileInput" accept=".zip" style="display:none">
+      </div>
+
+      <!-- Control de lotes -->
+      <div class="list-item flex items-center p-2 rounded-md">
+        <span class="text-gray-700 pl-2">Lotes Locales</span>
+        <label class="switch ml-auto">
+          <input type="checkbox" id="lotesToggle" checked>
+          <span class="slider"></span>
+        </label>
+      </div>
+    </aside>
+
+    <!-- Contenedor del mapa -->
+    <section class="flex-1 p-0 relative">
+      <div id="loading-screen">Cargando mapa...</div>
+      <div id="error-message"></div>
+      <div id="map"></div>
+    </section>
+  </main>
+
+  <!-- Script principal -->
+  <script>
+    const loadingScreen = document.getElementById('loading-screen');
+    const errorMessage = document.getElementById('error-message');
+    const lotesToggle = document.getElementById('lotesToggle');
+
+    function mostrarLoading() { loadingScreen.style.display = 'flex'; }
+    function ocultarLoading() { loadingScreen.style.display = 'none'; }
+    function mostrarError(mensaje) {
+      errorMessage.textContent = `Error: ${mensaje}`;
+      errorMessage.style.display = 'block';
+      setTimeout(() => { errorMessage.style.display = 'none'; }, 5000);
+    }
+
+    // ==============================
+    // 1. Inicializar mapa
+    // ==============================
+    const map = L.map('map').setView([-12.074, -77.095], 13);
+
+    const osm = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      maxZoom: 20, attribution: '&copy; OpenStreetMap'
+    }).addTo(map);
+
+    const satelite = L.tileLayer(
+      "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+      { attribution: "Tiles © Esri" }
+    );
+
+    const baseMaps = { "OSM": osm, "Satélite": satelite };
+    const layerControl = L.control.layers(baseMaps, {}).addTo(map);
+
+    // ==============================
+    // 2. Cargar lotes locales (API propia)
+    // ==============================
+    let lotesLayer = null;
+    async function cargarLotes() {
+      mostrarLoading();
+      try {
+        const response = await fetch("/api/lotes");
+        if (!response.ok) throw new Error(`Error en la API: ${response.status}`);
+        const geojsonData = await response.json();
+
+        lotesLayer = L.geoJSON(geojsonData, {
+          style: { color: "#ff8c00", weight: 2, opacity: 0.8, fillColor: "#ffbe76", fillOpacity: 0.4 },
+          onEachFeature: (feature, layer) => {
+            let popupContent = "<div><h3>Información del Lote</h3>";
+            for (let key in feature.properties) {
+              popupContent += `<p><b>${key}:</b> ${feature.properties[key]}</p>`;
+            }
+            popupContent += "</div>";
+            layer.bindPopup(popupContent);
+          }
+        }).addTo(map);
+
+        map.fitBounds(lotesLayer.getBounds());
+        layerControl.addOverlay(lotesLayer, "Lotes Locales");
+      } catch (err) {
+        mostrarError(err.message);
+      } finally {
+        ocultarLoading();
+      }
+    }
+
+    lotesToggle.addEventListener('change', () => {
+      if (lotesToggle.checked) {
+        if (lotesLayer) map.addLayer(lotesLayer);
+        else cargarLotes();
+      } else {
+        if (lotesLayer) map.removeLayer(lotesLayer);
+      }
+    });
+
+    document.addEventListener('DOMContentLoaded', cargarLotes);
+
+    // ==============================
+    // 3. Cargar shapefile ZIP
+    // ==============================
+    let capaShapefile = null;
+    const btnUpload = document.getElementById("btnUploadShp");
+    const fileInput = document.getElementById("fileInput");
+
+    btnUpload.addEventListener("click", () => fileInput.click());
+
+    fileInput.addEventListener("change", async (event) => {
+      const file = event.target.files[0];
+      if (!file) return;
+
+      mostrarLoading();
+      try {
+        const arrayBuffer = await file.arrayBuffer();
+        const geojson = await shp(arrayBuffer);
+
+        if (capaShapefile) map.removeLayer(capaShapefile);
+
+        capaShapefile = L.geoJSON(geojson, {
+          style: { color: "blue", weight: 2, opacity: 0.8, fillOpacity: 0.3 },
+          onEachFeature: (feature, layer) => {
+            if (feature.properties) {
+              let popup = "<h3>Atributos</h3><ul>";
+              for (let key in feature.properties) {
+                popup += `<li><b>${key}:</b> ${feature.properties[key]}</li>`;
+              }
+              popup += "</ul>";
+              layer.bindPopup(popup);
+            }
+          }
+        }).addTo(map);
+
+        map.fitBounds(capaShapefile.getBounds());
+        layerControl.addOverlay(capaShapefile, "Shapefile cargado");
+      } catch (err) {
+        mostrarError("Error leyendo SHP: " + err.message);
+      } finally {
+        ocultarLoading();
+      }
+    });
+
+    // ==============================
+    // 4. Capas del SICAR
+    // ==============================
+
+    // Parcelas (id:1)
+    const sicarParcelas = L.esri.featureLayer({
+      url: "https://georural.midagri.gob.pe/geoservicios/rest/services/public/Catastro_Rural/MapServer/1",
+      style: () => ({ color: "green", weight: 1 }),
+      onEachFeature: (feature, layer) => {
+        let popup = "<h3>Parcela</h3><ul>";
+        for (let key in feature.properties) {
+          popup += `<li><b>${key}:</b> ${feature.properties[key]}</li>`;
+        }
+        popup += "</ul>";
+        layer.bindPopup(popup);
+      }
+    }).addTo(map);
+    layerControl.addOverlay(sicarParcelas, "Parcelas SICAR");
+
+    // Comunidades (id:5)
+    const comunidadesLayer = L.esri.featureLayer({
+      url: "https://georural.midagri.gob.pe/geoservicios/rest/services/public/Catastro_Rural/MapServer/5",
+      style: () => ({ color: "brown", weight: 1, fillOpacity: 0.3 }),
+      onEachFeature: (feature, layer) => {
+        let popup = "<h3>Comunidad</h3><ul>";
+        for (let key in feature.properties) {
+          popup += `<li><b>${key}:</b> ${feature.properties[key]}</li>`;
+        }
+        popup += "</ul>";
+        layer.bindPopup(popup);
+      }
+    }).addTo(map);
+    layerControl.addOverlay(comunidadesLayer, "Comunidades SICAR");
+
+  </script>
+</body>
+</html>
